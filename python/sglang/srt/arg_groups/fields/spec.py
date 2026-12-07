@@ -129,7 +129,14 @@ class Spec(msgspec.Struct):
     ] = False
     speculative_token_map: A[
         Optional[str],
-        "The path of the draft model's small vocab table.",
+        "Path to a reduced draft vocabulary table (.pt local file, "
+        "<namespace>/<repo>/<filename>, <repo>/<filename>, or "
+        "hf://<namespace>/<repo>/<filename> / hf://<repo>/<filename>) storing "
+        "a 1-D integer tensor or list of unique target-model token IDs for "
+        "single-layer EAGLE/NEXTN drafts with an unsharded sliceable lm_head "
+        "(ignored by EAGLE3 and multi-layer EAGLE; unsupported on tied/fixed "
+        "MTP heads and IQuest-Q1 MTP). Build one from the target tokenizer "
+        "with `python3 -m sglang.srt.speculative.token_map`.",
     ] = None
     speculative_attention_mode: A[
         str,

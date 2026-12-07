@@ -371,6 +371,35 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
+#### Building a Custom Token Map
+
+You can generate a `--speculative-token-map` `.pt` file from the **target** model's tokenizer using `python3 -m sglang.srt.speculative.token_map`. External token maps are supported by single-layer EAGLE and NEXTN draft models with an unsharded sliceable `lm_head` (ignored by EAGLE-3 and multi-layer EAGLE, unsupported on tied-head or fixed-head MTP drafts such as Qwen3.5-2B MTP, and rejected by IQuest-Q1 MTP). Pass a local `.pt` path (use `./` for ambiguous relative paths), `<namespace>/<repo>/<filename>`, `<repo>/<filename>`, or explicit `hf://<namespace>/<repo>/<filename>` / `hf://<repo>/<filename>` to `--speculative-token-map`. The builder supports three modes:
+
+- **Zero-corpus (tokenizer prior)**: fast, deterministic ranking from `tiktoken.model`, `tokenizer.json` (BPE / Unigram), or `vocab.json` using ID order (a BPE merge-rank heuristic) or Unigram log-probabilities, with optional best-effort Unicode script floors (`--preset bilingual-zh` or `--preset multilingual`) so epoch-split multilingual tokenizers retain non-English coverage.
+- **Corpus frequency**: counts token frequencies over local `.txt`/`.jsonl` files or a streamed Hugging Face dataset (`--hf-dataset`).
+- **Hybrid**: combines corpus counts with best-effort minimum script floors and tokenizer-prior backfill.
+
+Script floor ratios are applied to the **remaining budget after specials and single-byte tokens** and rounded down (best-effort when fewer candidates exist in the vocabulary).
+
+```bash
+# Zero-corpus bilingual (best-effort 25% CJK floor over remaining slots) 65K token map
+python3 -m sglang.srt.speculative.token_map \
+    --model-path /path/to/target-model \
+    --output token_map_65536.pt \
+    --vocab-size 65536 \
+    --preset bilingual-zh \
+    --report-stats
+
+# Hybrid: calibrate on local JSONL/text corpus while keeping a multilingual floor
+python3 -m sglang.srt.speculative.token_map \
+    --model-path /path/to/target-model \
+    --corpus /path/to/prompts.jsonl \
+    --output token_map_hybrid_65536.pt \
+    --vocab-size 65536 \
+    --preset multilingual \
+    --report-stats
+```
+
 ---
 
 ### EAGLE-3 Decoding

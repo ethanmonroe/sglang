@@ -4,10 +4,10 @@ import contextlib
 import logging
 import os
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Literal, Optional, Tuple
 
 import torch
-from huggingface_hub import snapshot_download
+from huggingface_hub import hf_hub_download
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling import can_softmax_sample
@@ -46,6 +46,7 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
     max_speculative_num_draft_tokens,
 )
+from sglang.srt.speculative.token_map import validate_token_map
 from sglang.srt.utils import (
     is_cuda,
     is_hip,
@@ -732,34 +733,110 @@ def generate_simulated_accept_index_device(
     return sim_accept_index
 
 
-def load_token_map(token_map_path: str) -> List[int]:
-    if not os.path.exists(token_map_path):
-        repo_id = os.path.dirname(token_map_path)
-        file_name = os.path.basename(token_map_path)
+def _parse_hub_token_map_ref(token_map_path: str) -> Optional[Tuple[str, str]]:
+    """Parse remote Hub token-map references; return None for local paths.
 
-        cache_dir = None
-        if envs.SGLANG_USE_MODELSCOPE.get():
-            from modelscope.utils.file_utils import get_model_cache_root
+    Supports:
+    - Explicit ``hf://<repo>/<filename>`` (unnamespaced root file) or
+      ``hf://<namespace>/<repo>/<filename...>`` (namespaced repo with optional
+      subpaths).
+    - Implicit ``<namespace>/<repo>/<filename...>`` or legacy unnamespaced
+      ``<repo>/<filename>`` when the first path segment does not exist locally.
+    """
+    if not token_map_path:
+        return None
 
-            cached_repo_path = os.path.join(get_model_cache_root(), repo_id)
-            if os.path.exists(cached_repo_path):
-                cache_dir = cached_repo_path
+    if token_map_path.startswith("hf://"):
+        rest = token_map_path[len("hf://") :]
+        if "\\" in rest:
+            raise ValueError(f"Invalid Hub token map reference: {token_map_path!r}")
+        parts = rest.split("/")
+        if len(parts) < 2 or any(not part or part in (".", "..") for part in parts):
+            raise ValueError(f"Invalid Hub token map reference: {token_map_path!r}")
+        if len(parts) == 2:
+            return parts[0], parts[1]
+        return f"{parts[0]}/{parts[1]}", "/".join(parts[2:])
 
-        if cache_dir is None:
+    if os.path.isabs(token_map_path) or "\\" in token_map_path:
+        return None
+    if token_map_path.startswith((".", "~")):
+        return None
+    if (
+        len(token_map_path) >= 2
+        and token_map_path[1] == ":"
+        and token_map_path[0].isalpha()
+    ):
+        return None
+    parts = token_map_path.split("/")
+    if (
+        len(parts) < 2
+        or ":" in parts[0]
+        or os.path.exists(parts[0])
+        or any(not part or part in (".", "..") for part in parts)
+    ):
+        return None
+    if len(parts) == 2:
+        return parts[0], parts[1]
+    return f"{parts[0]}/{parts[1]}", "/".join(parts[2:])
+
+
+def load_token_map(
+    token_map_path: str,
+    *,
+    vocab_size: Optional[int] = None,
+    min_size: int = 1,
+) -> torch.Tensor:
+    if token_map_path.startswith("hf://"):
+        hub_ref = _parse_hub_token_map_ref(token_map_path)
+        assert hub_ref is not None
+        repo_id, file_name = hub_ref
+        token_map_path = hf_hub_download(repo_id=repo_id, filename=file_name)
+    else:
+        resolved_path = os.path.expanduser(token_map_path)
+        if os.path.isfile(resolved_path):
+            token_map_path = resolved_path
+        elif os.path.exists(resolved_path):
+            raise IsADirectoryError(f"Token map path is not a file: {token_map_path}")
+        else:
+            hub_ref = _parse_hub_token_map_ref(token_map_path)
+            if hub_ref is None:
+                raise FileNotFoundError(f"Token map file not found: {token_map_path}")
+
+            repo_id, file_name = hub_ref
             if envs.SGLANG_USE_MODELSCOPE.get():
-                from modelscope.hub.snapshot_download import (
-                    snapshot_download as download_func,
-                )
-            else:
-                download_func = snapshot_download
-            cache_dir = download_func(
-                repo_id,
-                ignore_patterns=["*.bin", "*.safetensors"],
-            )
+                from modelscope.utils.file_utils import get_model_cache_root
 
-        token_map_path = os.path.join(cache_dir, file_name)
-    hot_token_id = torch.load(token_map_path, weights_only=True)
-    return torch.tensor(hot_token_id, dtype=torch.int64)
+                cached_file_path = os.path.join(
+                    get_model_cache_root(), repo_id, file_name
+                )
+                if os.path.isfile(cached_file_path):
+                    token_map_path = cached_file_path
+                else:
+                    try:
+                        from modelscope.hub.file_download import model_file_download
+                    except ImportError:
+                        model_file_download = None
+
+                    if model_file_download is not None:
+                        token_map_path = model_file_download(
+                            model_id=repo_id,
+                            file_path=file_name,
+                        )
+                    else:
+                        from modelscope.hub.snapshot_download import (
+                            snapshot_download as ms_snapshot_download,
+                        )
+
+                        cache_dir = ms_snapshot_download(
+                            repo_id,
+                            ignore_patterns=["*.bin", "*.safetensors"],
+                        )
+                        token_map_path = os.path.join(cache_dir, file_name)
+            else:
+                token_map_path = hf_hub_download(repo_id=repo_id, filename=file_name)
+
+    hot_token_id = torch.load(token_map_path, map_location="cpu", weights_only=True)
+    return validate_token_map(hot_token_id, vocab_size=vocab_size, min_size=min_size)
 
 
 @contextmanager

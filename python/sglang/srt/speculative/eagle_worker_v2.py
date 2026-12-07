@@ -399,7 +399,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 )
             self.hot_token_id = None
         elif get_spec().speculative_token_map is not None:
-            self.hot_token_id = load_token_map(get_spec().speculative_token_map)
+            self.hot_token_id = load_token_map(
+                get_spec().speculative_token_map,
+                vocab_size=self.target_worker.model_config.vocab_size,
+                min_size=max(1, self.topk),
+            )
         else:
             self.hot_token_id = None
 
@@ -439,7 +443,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 )
 
         else:
-            if self.hot_token_id is not None and head is not None:
+            if self.hot_token_id is not None:
+                if head is None:
+                    raise ValueError(
+                        "--speculative-token-map requires a shared draft lm_head, "
+                        "but no target head weight was available to slice."
+                    )
+                target_vocab_size = self.target_worker.model_config.vocab_size
+                if head.shape[0] < target_vocab_size:
+                    raise ValueError(
+                        f"--speculative-token-map requires an unsharded full-vocabulary "
+                        f"target lm_head (got {head.shape[0]} rows vs vocab_size="
+                        f"{target_vocab_size}); vocabulary-parallel draft heads are not "
+                        "supported with --speculative-token-map."
+                    )
                 head = head.clone()
                 self.hot_token_id = self.hot_token_id.to(head.device)
                 head.data = head.data[self.hot_token_id]
@@ -447,6 +464,50 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            self._verify_hot_token_head_bound(head)
+
+    def _verify_hot_token_head_bound(
+        self, expected_head: Optional[torch.Tensor]
+    ) -> None:
+        """Ensure the draft model actually bound the sliced lm_head when hot_token_id is set."""
+        if self.hot_token_id is None:
+            return
+        if expected_head is None:
+            raise ValueError(
+                "--speculative-token-map requires a shared draft lm_head, "
+                "but no target head weight was bound."
+            )
+        draft_model = self.draft_runner.model
+        expected_width = int(self.hot_token_id.shape[0])
+        bound_head = None
+        if hasattr(draft_model, "get_embed_and_head"):
+            _, bound_head = draft_model.get_embed_and_head()
+        elif hasattr(draft_model, "lm_head") and hasattr(draft_model.lm_head, "weight"):
+            bound_head = draft_model.lm_head.weight
+        else:
+            shared_head = getattr(
+                getattr(draft_model, "model", None), "shared_head", None
+            )
+            if shared_head is not None and hasattr(shared_head, "head"):
+                bound_head = getattr(shared_head.head, "weight", None)
+
+        if (
+            not isinstance(bound_head, torch.Tensor)
+            or bound_head.shape != expected_head.shape
+            or bound_head.data_ptr() != expected_head.data_ptr()
+        ):
+            actual_width = (
+                int(bound_head.shape[0])
+                if isinstance(bound_head, torch.Tensor) and bound_head.ndim >= 1
+                else None
+            )
+            raise ValueError(
+                f"--speculative-token-map specifies {expected_width} tokens, but draft "
+                f"model {type(draft_model).__name__} did not bind the sliced lm_head "
+                f"weight (bound output width={actual_width}; for example, tied word "
+                "embeddings or a fixed draft head). Omit --speculative-token-map for "
+                "this draft model."
+            )
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
